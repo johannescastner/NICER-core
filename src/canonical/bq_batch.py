@@ -30,6 +30,7 @@ import json
 import re
 import time
 import uuid
+from datetime import date
 
 import sqlglot.expressions as exp
 from google.cloud import bigquery
@@ -81,6 +82,8 @@ def merge_upsert_json_rows(
     insert_only: bool = False,
     maximum_bytes_billed: int | None = None,
     transactional_insert_fence: bool = False,
+    partition_key: str | None = None,
+    receipt_control_table: str | None = None,
 ) -> None:
     """Idempotent upsert: batch-LOAD ``rows`` into a temp staging table,
     then ``MERGE`` into ``target_table_fqn`` matching on ``merge_keys``.
@@ -140,6 +143,15 @@ def merge_upsert_json_rows(
         raise ValueError("maximum_bytes_billed must be a positive INT64")
     if transactional_insert_fence and (not insert_only or delete_unmatched or version_column is not None):
         raise ValueError("The transaction fence requires an insert-only, preserve-unmatched merge")
+    if partition_key is not None and (not transactional_insert_fence or
+            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", partition_key)):
+        raise ValueError("Partition pruning requires an exact fenced DATE column")
+    if receipt_control_table is not None and (
+            target_table_fqn != "collectiwise-nicer.raw_city_observations.recorded_observations" or
+            receipt_control_table != "collectiwise-nicer.raw_city_observations.recorded_source_control" or
+            partition_key != "dedup_day" or not insert_only or
+            not {"source_id", "object_path", "object_generation", "object_sha256", "member_status"} <= set(rows[0])):
+        raise ValueError("Only recorded source receipts can share the raw transaction")
     cols = list(rows[0].keys())
     if version_column is not None and version_column not in cols:
         raise ValueError("version_column must be present in every source row")
@@ -171,6 +183,27 @@ def merge_upsert_json_rows(
         raise ValueError(
             f"rows contain columns not in target {target_table_fqn}: {missing}"
         )
+    partition_days = ()
+    if partition_key is not None:
+        if target_schema.get(partition_key) != "DATE" or partition_key not in cols:
+            raise ValueError("The partition key must be the physical DATE column")
+        by_identity = {}
+        days = set()
+        for row in rows:
+            day = row.get(partition_key)
+            if type(day) is not str:
+                raise ValueError("Every retained identity needs its exact DATE partition")
+            try:
+                if date.fromisoformat(day).isoformat() != day:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("Every retained identity needs its exact DATE partition") from None
+            identity = tuple(row.get(key) for key in merge_keys)
+            if identity in by_identity and by_identity[identity] != day:
+                raise ValueError("One retained identity cannot occupy two DATE partitions")
+            by_identity[identity] = day
+            days.add(day)
+        partition_days = tuple(sorted(days))
 
     staging_base = (staging_dataset_fqn + "." + table_name) if staging_dataset_fqn else target_table_fqn
     staging_fqn = f"{staging_base}_merge_staging_{uuid.uuid4().hex}"
@@ -209,15 +242,21 @@ def merge_upsert_json_rows(
             alias=source_alias,
             table=True,
         )
-        on_clause = exp.and_(
-            *[
+        matches = [
                 exp.EQ(
                     this=exp.column(k, table=target_alias, quoted=True),
                     expression=exp.column(k, table=source_alias, quoted=True),
                 )
                 for k in merge_keys
             ]
-        )
+        if partition_key is not None:
+            matches.extend([
+                exp.EQ(this=exp.column(partition_key, table=target_alias, quoted=True),
+                       expression=exp.column(partition_key, table=source_alias, quoted=True)),
+                exp.In(this=exp.column(partition_key, table=target_alias, quoted=True),
+                       expressions=[exp.Date(this=exp.Literal.string(day)) for day in partition_days]),
+            ])
+        on_clause = exp.and_(*matches)
         when_clauses: list[exp.When] = []
         if update_cols and not insert_only:
             when_clauses.append(
@@ -283,7 +322,26 @@ def merge_upsert_json_rows(
                 raise ValueError("The fenced target must be a safe physical BigQuery relation")
             target_quoted = ".".join(f"`{part}`" for part in (project, dataset, table_name))
             merge_sql = ("BEGIN TRANSACTION;\nDELETE FROM " + target_quoted +
-                         " WHERE FALSE;\n" + merge_sql + ";\nCOMMIT TRANSACTION;")
+                         " WHERE FALSE;\n" + merge_sql + ";")
+            if receipt_control_table is not None:
+                # The compact receipt projection is committed with its raw
+                # members. It is never an independently advanced cursor.
+                control = "`" + receipt_control_table + "`"
+                stage = "`" + staging_fqn + "`"
+                merge_sql += ("\nMERGE " + control + " AS C USING (SELECT DISTINCT "
+                    "source_id, object_path, object_generation, object_sha256, "
+                    "dedup_day AS retrieved_day FROM " + stage + " WHERE member_status IN "
+                    "('receipt', 'empty_snapshot')) AS S ON "
+                    "C.record_kind = 'receipt' AND C.source_id = S.source_id "
+                    "AND C.object_path = S.object_path "
+                    "AND C.object_generation = S.object_generation "
+                    "AND C.object_sha256 = S.object_sha256 "
+                    "AND C.retrieved_day = S.retrieved_day "
+                    "WHEN NOT MATCHED THEN INSERT (record_kind, source_id, object_path, "
+                    "object_generation, object_sha256, retrieved_day) VALUES "
+                    "('receipt', S.source_id, S.object_path, S.object_generation, "
+                    "S.object_sha256, S.retrieved_day);")
+            merge_sql += "\nCOMMIT TRANSACTION;"
         merge_config = (bigquery.QueryJobConfig(maximum_bytes_billed=maximum_bytes_billed)
                         if maximum_bytes_billed is not None else None)
         if merge_config is None:
