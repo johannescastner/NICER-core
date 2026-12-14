@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import time
 import uuid
 
@@ -77,6 +78,9 @@ def merge_upsert_json_rows(
     delete_unmatched: bool = False,
     version_column: str | None = None,
     staging_dataset_fqn: str | None = None,
+    insert_only: bool = False,
+    maximum_bytes_billed: int | None = None,
+    transactional_insert_fence: bool = False,
 ) -> None:
     """Idempotent upsert: batch-LOAD ``rows`` into a temp staging table,
     then ``MERGE`` into ``target_table_fqn`` matching on ``merge_keys``.
@@ -104,6 +108,12 @@ def merge_upsert_json_rows(
         version_column: optional monotonic integer column. A matched row is
             updated only when the incoming version is newer; callers must
             deduplicate source keys within their batch.
+        insert_only: immutable source receipts keep the first retained row for
+            a logical observation key. Replaying a later identical source
+            update may not replace its original object provenance.
+        transactional_insert_fence: opt-in table lock for an insert-only
+            writer whose independent scheduled executions may overlap. A
+            conflicting transaction fails; its source remains replayable.
         staging_dataset_fqn: optional private project.dataset for staging a
             shared target, so intermediate/replayed rows never become public.
         delete_unmatched: opt-in, default ``False``. When ``True``, target
@@ -125,6 +135,11 @@ def merge_upsert_json_rows(
     """
     if not rows:
         return
+    if maximum_bytes_billed is not None and (type(maximum_bytes_billed) is not int or
+            not 0 < maximum_bytes_billed <= 2**63 - 1):
+        raise ValueError("maximum_bytes_billed must be a positive INT64")
+    if transactional_insert_fence and (not insert_only or delete_unmatched or version_column is not None):
+        raise ValueError("The transaction fence requires an insert-only, preserve-unmatched merge")
     cols = list(rows[0].keys())
     if version_column is not None and version_column not in cols:
         raise ValueError("version_column must be present in every source row")
@@ -204,7 +219,7 @@ def merge_upsert_json_rows(
             ]
         )
         when_clauses: list[exp.When] = []
-        if update_cols:
+        if update_cols and not insert_only:
             when_clauses.append(
                 exp.When(
                     matched=True,
@@ -257,7 +272,24 @@ def merge_upsert_json_rows(
             on=on_clause,
             whens=exp.Whens(expressions=when_clauses),
         )
-        bq.query(merge_stmt.sql(dialect="bigquery")).result()
+        merge_sql = merge_stmt.sql(dialect="bigquery")
+        if transactional_insert_fence:
+            # BigQuery allows INSERT-only MERGEs to race even in transactions.
+            # Its documented no-op DELETE acquires the table-level lock; a
+            # competing script aborts before it can insert duplicate keys.
+            if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", project) or
+                    not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", dataset) or
+                    not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table_name)):
+                raise ValueError("The fenced target must be a safe physical BigQuery relation")
+            target_quoted = ".".join(f"`{part}`" for part in (project, dataset, table_name))
+            merge_sql = ("BEGIN TRANSACTION;\nDELETE FROM " + target_quoted +
+                         " WHERE FALSE;\n" + merge_sql + ";\nCOMMIT TRANSACTION;")
+        merge_config = (bigquery.QueryJobConfig(maximum_bytes_billed=maximum_bytes_billed)
+                        if maximum_bytes_billed is not None else None)
+        if merge_config is None:
+            bq.query(merge_sql).result()
+        else:
+            bq.query(merge_sql, job_config=merge_config).result()
     finally:
         # Use BigQuery's native table-deletion API. Rendering this cleanup as
         # SQL is unnecessary and, with the deployed sqlglot version, emitted
